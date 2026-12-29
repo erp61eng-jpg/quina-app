@@ -23,7 +23,6 @@ QTD_LINHAS = 8
 QTD_COLUNAS = 10
 CACHE_FILE = "quina_cache.json"
 
-# Base de contingência caso a Caixa esteja temporariamente fora do ar
 FALLBACK_QUINA = [
     [7, 14, 28, 45, 62], [3, 22, 35, 58, 79], [12, 19, 41, 60, 71],
     [5, 27, 33, 52, 68], [1, 18, 39, 44, 76], [9, 25, 48, 63, 75],
@@ -74,7 +73,6 @@ def carregar_cache_local():
 # ==============================================================================
 @st.cache_data(ttl=7200, show_spinner=False)
 def buscar_50_concursos_caixa():
-    """Consulta a API oficial da Caixa e busca os últimos 50 sorteios com multithreading."""
     url_base = "https://servicebus2.caixa.gov.br/portaldeloterias/api/quina"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -203,7 +201,7 @@ def construir_todos_grupos():
 
 
 # ==============================================================================
-# 3. MOTOR ESTATÍSTICO, CICLO & FUNIL DE ELLIOTT (TOP 40)
+# 3. MOTOR ESTATÍSTICO, CICLO, FUNIL DE ELLIOTT & CORINGAS DE COBERTURA
 # ==============================================================================
 def contar_consecutivos(jogo):
     maior = seq = 1
@@ -350,6 +348,29 @@ def calcular_estatisticas_dinamicas(historico_fatia, grupos_base):
         "max_rep": max_rep,
         "stats_grupos": stats_grupos,
     }
+
+
+def gerar_coringas_cobertura(pool_dezenas, qtd_jogos=10, seed=42):
+    pool = sorted(set(pool_dezenas))
+    if len(pool) < 5:
+        return []
+    rng = random.Random(seed)
+    pares_cobertos = set()
+    jogos = []
+    candidatos = list(combinations(pool, 5))
+    rng.shuffle(candidatos)
+    amostra = candidatos[:2500]
+
+    for _ in range(qtd_jogos):
+        if not amostra:
+            break
+        melhor = max(
+            amostra,
+            key=lambda j: sum(1 for p in combinations(j, 2) if p not in pares_cobertos),
+        )
+        jogos.append(sorted(list(melhor)))
+        pares_cobertos.update(combinations(melhor, 2))
+    return jogos
 
 
 # ==============================================================================
@@ -577,6 +598,8 @@ if "jogos_fechamento" not in st.session_state:
     st.session_state.jogos_fechamento = []
 if "jogos_fechamento_filtrados" not in st.session_state:
     st.session_state.jogos_fechamento_filtrados = []
+if "jogos_coringa" not in st.session_state:
+    st.session_state.jogos_coringa = []
 
 
 def sincronizar_filtros_com_historico(stats_atuais, top40):
@@ -808,12 +831,13 @@ def ler_arquivo_jogos_txt(conteudo_texto):
 st.title("🍀 Quina: Laboratório & Fechamentos")
 st.caption(
     f"Análise Ativa: Últimos {qtd_analise} Concursos ({st.session_state.origem_dados}) • "
-    "Matriz 8x10 • Top 40 Elliott • Linhas, Colunas, Moldura & Miolo."
+    "Matriz 8x10 • Top 40 Elliott • Cobertura Coringa"
 )
 
-tab_fechamento, tab_gerador, tab_conferir, tab_filtros, tab_hist, tab_volante = st.tabs([
+tab_fechamento, tab_gerador, tab_coringa, tab_conferir, tab_filtros, tab_hist, tab_volante = st.tabs([
     "🎯 Fechamentos & Funil",
     "🚀 Gerador de Apostas",
+    "🃏 Jogos Coringa",
     "🎟️ Conferir Jogos (TXT)",
     "⚙️ Filtros & Estatísticas",
     f"📜 Concursos ({qtd_analise}), Linhas, Colunas & Heatmap",
@@ -844,16 +868,15 @@ with tab_fechamento:
 
     st.divider()
     st.subheader(f"1. Frequência das 80 Dezenas (Últimos {qtd_analise} Concursos)")
-    linhas_texto = []
-    for r in range(8):
-        linha_nums = [f"{r*10+c+1:02d}: {stats['cnt_dezenas'][r*10+c+1]}x" for c in range(10)]
-        linhas_texto.append(" | ".join(linha_nums))
+    linhas_texto = [
+        " | ".join([f"{r*10+c+1:02d}: {stats['cnt_dezenas'][r*10+c+1]}x" for c in range(10)])
+        for r in range(8)
+    ]
     st.text("\n".join(linhas_texto))
 
     st.divider()
     st.subheader("2. As 40 Dezenas Ranqueadas pelo Funil de Elliott (Top 40)")
-    str_sugestao_40 = " ".join([f"{n:02d}" for n in top40_elliott])
-    st.code(f"Top 40 Elliott: {str_sugestao_40}")
+    st.code(f"Top 40 Elliott: {' '.join([f'{n:02d}' for n in top40_elliott])}")
 
     with st.expander("Ver Detalhes do Score do Funil (Top 40)"):
         df_funil = pd.DataFrame(lista_funil_detalhada[:40])
@@ -892,13 +915,10 @@ with tab_fechamento:
     else:
         if st.button("Calcular e Depurar Jogos 🧮", width="stretch"):
             regras_comp = obter_regras_compiladas()
-
             if "Filtros Definidos" in gar:
                 with st.spinner("Analisando combinações e aplicando filtros ativos diretamente..."):
                     jogos_aprovados = []
                     total_testados = 0
-                    teto_limite = 5000
-
                     for comb in combinations(dezenas_digitadas, 5):
                         total_testados += 1
                         cand = sorted(list(comb))
@@ -914,17 +934,14 @@ with tab_fechamento:
                             st.session_state.min_quadrantes, quads_sets
                         ):
                             jogos_aprovados.append(cand)
-                            if len(jogos_aprovados) >= teto_limite:
+                            if len(jogos_aprovados) >= 5000:
                                 break
-
                     st.session_state.jogos_fechamento = jogos_aprovados
                     st.session_state.jogos_fechamento_filtrados = jogos_aprovados
                     st.session_state.taxa_cobertura = 100.0
                     st.session_state.total_combinacoes_testadas = total_testados
                     st.session_state.tipo_execucao_sec3 = "filtros_diretos"
             else:
-                if len(dezenas_digitadas) > 22 and ("Quadra" in gar or "Terno" in gar):
-                    st.warning("⚠️ Universo grande: o cálculo usará amostragem controlada de candidatos para evitar estouro de RAM.")
                 with st.spinner("Processando fechamento matemático da Quina..."):
                     j_fech, cob = gerar_fechamento_guloso_quina(dezenas_digitadas, gar)
                     st.session_state.jogos_fechamento = j_fech
@@ -935,21 +952,6 @@ with tab_fechamento:
 
     if st.session_state.jogos_fechamento:
         qtd_total = len(st.session_state.jogos_fechamento)
-        tipo_exec = st.session_state.get("tipo_execucao_sec3", "garantia_pura")
-
-        st.markdown("#### 📊 Resultado da 3ª Seção (Quina):")
-        if tipo_exec == "filtros_diretos":
-            testados = st.session_state.get("total_combinacoes_testadas", qtd_total)
-            st.success(
-                f"🎯 **Depuração Concluída na 3ª Seção:** Das **{testados:,}** combinações testadas, "
-                f"**{qtd_total:,} jogos atenderam 100% dos filtros ativos**."
-            )
-        else:
-            st.success(
-                f"📦 **Desdobramento Concluído na 3ª Seção:** **{qtd_total:,} apostas geradas** "
-                f"com cobertura de **{st.session_state.get('taxa_cobertura', 100):.1f}%**."
-            )
-
         st.download_button(
             "📥 Baixar Jogos da 3ª Seção (.TXT)",
             data=converter_para_txt(st.session_state.jogos_fechamento),
@@ -958,95 +960,8 @@ with tab_fechamento:
             key="btn_down_sec3",
             width="stretch",
         )
-
         with st.expander(f"Ver Lista de Apostas da Quina ({qtd_total} jogos)", expanded=True):
             for i, j in enumerate(st.session_state.jogos_fechamento[:100]):
-                renderizar_card_aposta_colorido(i + 1, j)
-            if qtd_total > 100:
-                st.caption(f"Mostrando as primeiras 100 de {qtd_total} apostas geradas. Baixe o TXT para ver todas.")
-
-    st.divider()
-    st.subheader("4. Re-depuração Adicional & Upload de Jogos")
-    origem_depuracao = st.radio(
-        "Selecione a fonte para re-depurar:",
-        [
-            "Apostas da 3ª Seção (Memória Atual)",
-            "📁 Fazer Upload de Arquivo .TXT (Jogos Externos da Quina)",
-        ],
-        horizontal=True,
-    )
-
-    base_para_filtrar = []
-    nome_origem = ""
-
-    if "Upload" in origem_depuracao:
-        arq_upload = st.file_uploader(
-            "Carregue o arquivo .TXT com apostas de 5 dezenas para refinar:",
-            type=["txt"],
-            key="upload_jogos_pre_depurados",
-        )
-        if arq_upload is not None:
-            conteudo_txt = arq_upload.getvalue().decode("utf-8", errors="ignore")
-            base_para_filtrar, ignoradas = ler_arquivo_jogos_txt(conteudo_txt)
-            if ignoradas:
-                st.caption(f"ℹ️ {ignoradas} linha(s) ignorada(s) por não conterem exatamente 5 dezenas válidas.")
-            if base_para_filtrar:
-                st.info(f"📂 **{len(base_para_filtrar):,} apostas da Quina** carregadas do arquivo.")
-                nome_origem = "Arquivo TXT"
-            else:
-                st.error("Nenhuma aposta válida de 5 dezenas encontrada no arquivo.")
-    else:
-        if st.session_state.jogos_fechamento:
-            base_para_filtrar = st.session_state.jogos_fechamento
-            nome_origem = "Apostas da 3ª Seção"
-            st.caption(f"Base disponível para re-filtrar: **{len(base_para_filtrar):,} apostas**.")
-        else:
-            st.info("Nenhuma aposta gerada na 3ª Seção para re-depurar.")
-
-    if base_para_filtrar:
-        if st.button("Executar Nova Passada de Filtros 🧹", width="stretch"):
-            regras_comp = obter_regras_compiladas()
-            jogos_depurados = []
-
-            with st.spinner("Re-filtrando apostas da Quina..."):
-                for c in base_para_filtrar:
-                    if validar_jogo(
-                        c, set(c), regras_comp,
-                        st.session_state.filtro_soma_ativo, st.session_state.faixa_soma,
-                        st.session_state.filtro_consec_ativo, st.session_state.max_consec,
-                        st.session_state.f_rep_ant_ativo, st.session_state.rep_ant_faixa, ult_set,
-                        st.session_state.f_max_coinc_ativo, st.session_state.max_coinc_30, hist_sets,
-                        st.session_state.f_freq_30_ativo, st.session_state.faixa_quentes, st.session_state.faixa_frias,
-                        stats["quentes"], stats["frias"],
-                        st.session_state.filtro_quads_ativo, st.session_state.max_por_quadrante,
-                        st.session_state.min_quadrantes, quads_sets
-                    ):
-                        jogos_depurados.append(c)
-
-            st.session_state.jogos_fechamento_filtrados = jogos_depurados
-
-            qtd_ini = len(base_para_filtrar)
-            qtd_fim = len(jogos_depurados)
-            if qtd_fim > 0:
-                reducao = ((qtd_ini - qtd_fim) / qtd_ini) * 100
-                st.success(
-                    f"🎉 Re-depuração Concluída ({nome_origem})! De **{qtd_ini:,}** restaram "
-                    f"**{qtd_fim:,} bilhetes** (Corte adicional de **{reducao:.1f}%**)."
-                )
-            else:
-                st.error("Nenhum jogo passou pelos filtros atuais.")
-
-        if st.session_state.jogos_fechamento_filtrados:
-            st.write(f"### 📋 Jogos Re-depurados ({len(st.session_state.jogos_fechamento_filtrados)} bilhetes):")
-            st.download_button(
-                "📥 Baixar Lista Re-depurada (.TXT)",
-                data=converter_para_txt(st.session_state.jogos_fechamento_filtrados),
-                file_name="quina_redepurada_sec4.txt",
-                mime="text/plain",
-                key="btn_down_sec4",
-                width="stretch",
-            )
-            for i, j in enumerate(st.session_state.jogos_fechamento_filtrados[:100]):
                 renderizar_card_aposta_colorido(i + 1, j)
 
 # ==============================================================================
@@ -1060,33 +975,26 @@ with tab_gerador:
         regras_comp = obter_regras_compiladas()
         jogos, unicos, t = [], set(), 0
         pool = list(range(1, 81))
-
-        with st.spinner("Filtrando apostas da Quina segundo as regras..."):
-            while len(jogos) < qtd and t < 250_000:
-                c = sorted(random.sample(pool, 5))
-                ctup = tuple(c)
-                if ctup not in unicos:
-                    if validar_jogo(
-                        c, set(c), regras_comp,
-                        st.session_state.filtro_soma_ativo, st.session_state.faixa_soma,
-                        st.session_state.filtro_consec_ativo, st.session_state.max_consec,
-                        st.session_state.f_rep_ant_ativo, st.session_state.rep_ant_faixa, ult_set,
-                        st.session_state.f_max_coinc_ativo, st.session_state.max_coinc_30, hist_sets,
-                        st.session_state.f_freq_30_ativo, st.session_state.faixa_quentes, st.session_state.faixa_frias,
-                        stats["quentes"], stats["frias"],
-                        st.session_state.filtro_quads_ativo, st.session_state.max_por_quadrante,
-                        st.session_state.min_quadrantes, quads_sets
-                    ):
-                        jogos.append(c)
-                        unicos.add(ctup)
-                t += 1
-
+        while len(jogos) < qtd and t < 250_000:
+            c = sorted(random.sample(pool, 5))
+            ctup = tuple(c)
+            if ctup not in unicos and validar_jogo(
+                c, set(c), regras_comp,
+                st.session_state.filtro_soma_ativo, st.session_state.faixa_soma,
+                st.session_state.filtro_consec_ativo, st.session_state.max_consec,
+                st.session_state.f_rep_ant_ativo, st.session_state.rep_ant_faixa, ult_set,
+                st.session_state.f_max_coinc_ativo, st.session_state.max_coinc_30, hist_sets,
+                st.session_state.f_freq_30_ativo, st.session_state.faixa_quentes, st.session_state.faixa_frias,
+                stats["quentes"], stats["frias"],
+                st.session_state.filtro_quads_ativo, st.session_state.max_por_quadrante,
+                st.session_state.min_quadrantes, quads_sets
+            ):
+                jogos.append(c)
+                unicos.add(ctup)
+            t += 1
         st.session_state.jogos_aleatorios = jogos
-        if not jogos:
-            st.error("Nenhum jogo passou pelos critérios configurados. Alivie alguns filtros na aba de Filtros.")
 
     if st.session_state.jogos_aleatorios:
-        st.success(f"{len(st.session_state.jogos_aleatorios)} jogos gerados:")
         st.download_button(
             "Baixar Jogos da Quina em TXT",
             data=converter_para_txt(st.session_state.jogos_aleatorios),
@@ -1096,6 +1004,35 @@ with tab_gerador:
         )
         for i, j in enumerate(st.session_state.jogos_aleatorios):
             renderizar_card_aposta_colorido(i + 1, j)
+
+# ==============================================================================
+# ABA: JOGOS CORINGA (COBERTURA DE PARES - SEM ALTERAR PROBABILIDADE REAL)
+# ==============================================================================
+with tab_coringa:
+    st.subheader("🃏 Jogos Coringa (Cobertura Máxima de Pares no Pool)")
+    st.caption("Não há coringa oficial nem aumento de probabilidade real da Quina; este modo apenas espalha pares distintos dentro do pool escolhido.")
+    c_p1, c_p2, c_p3 = st.columns([2, 1, 1])
+    with c_p1:
+        pool_txt = st.text_input("Pool de Dezenas:", value=" ".join([f"{n:02d}" for n in top40_elliott[:24]]))
+    with c_p2:
+        qtd_coringa = st.number_input("Qtd. de Jogos Coringa:", min_value=1, max_value=50, value=10)
+    with c_p3:
+        seed_coringa = st.number_input("Semente (Seed):", min_value=1, max_value=9999, value=42)
+
+    pool_nums = extrair_dezenas_texto(pool_txt)
+    if st.button("Gerar Jogos Coringa 🃏", width="stretch"):
+        st.session_state.jogos_coringa = gerar_coringas_cobertura(pool_nums, int(qtd_coringa), int(seed_coringa))
+
+    if st.session_state.jogos_coringa:
+        st.download_button(
+            "📥 Baixar Jogos Coringa (.TXT)",
+            data=converter_para_txt(st.session_state.jogos_coringa),
+            file_name="quina_coringa.txt",
+            mime="text/plain",
+            width="stretch",
+        )
+        for i, j in enumerate(st.session_state.jogos_coringa):
+            renderizar_card_aposta_colorido(i + 1, j, extra="Coringa")
 
 # ==============================================================================
 # ABA: CONFERIR JOGOS (ARQUIVO .TXT - QUINA)
@@ -1109,103 +1046,62 @@ with tab_conferir:
         dezenas_extraidas = extrair_dezenas_texto(res_digitado)
         if len(dezenas_extraidas) == 5:
             st.success(f"Resultado: `{' - '.join([f'{n:02d}' for n in dezenas_extraidas])}`")
-        elif res_digitado.strip():
-            st.warning(f"{len(dezenas_extraidas)} dezenas digitadas (precisa de 5).")
 
-    st.divider()
     arquivo_enviado = st.file_uploader("Buscar arquivo de apostas (.TXT):", type=["txt"])
     jogos_conferir = []
 
     if arquivo_enviado is not None:
-        try:
-            conteudo = arquivo_enviado.getvalue().decode("utf-8")
-        except UnicodeDecodeError:
-            conteudo = arquivo_enviado.getvalue().decode("latin-1")
-
+        conteudo = arquivo_enviado.getvalue().decode("utf-8", errors="ignore")
         jogos_conferir, ignoradas = ler_arquivo_jogos_txt(conteudo)
         if ignoradas:
-            st.caption(f"ℹ️ {ignoradas} linha(s) ignorada(s) por não conterem exatamente 5 dezenas válidas.")
-        if jogos_conferir:
-            st.write(f"**{len(jogos_conferir)} apostas carregadas do arquivo.**")
-        else:
-            st.error("Nenhuma aposta válida de 5 dezenas encontrada no arquivo.")
+            st.caption(f"ℹ️ {ignoradas} linha(s) ignorada(s).")
     else:
-        st.caption("Ou confira apostas geradas na memória desta sessão:")
         opcao_sessao = st.selectbox(
             "Usar da memória:",
-            [
-                "Nenhum",
-                "Jogos da 3ª Seção (Desdobramento/Filtros Diretos)",
-                "Jogos Re-depurados da 4ª Seção",
-                "Jogos do Gerador de Apostas",
-            ],
+            ["Nenhum", "Jogos da 3ª Seção", "Jogos do Gerador", "Jogos Coringa"],
         )
-        if opcao_sessao == "Jogos da 3ª Seção (Desdobramento/Filtros Diretos)":
+        if opcao_sessao == "Jogos da 3ª Seção":
             jogos_conferir = st.session_state.jogos_fechamento
-        elif opcao_sessao == "Jogos Re-depurados da 4ª Seção":
-            jogos_conferir = st.session_state.jogos_fechamento_filtrados
-        elif opcao_sessao == "Jogos do Gerador de Apostas":
+        elif opcao_sessao == "Jogos do Gerador":
             jogos_conferir = st.session_state.jogos_aleatorios
+        elif opcao_sessao == "Jogos Coringa":
+            jogos_conferir = st.session_state.jogos_coringa
 
     if len(dezenas_extraidas) == 5 and jogos_conferir:
-        st.divider()
-        so_premiados = st.checkbox("Mostrar apenas apostas premiadas (Duque, Terno, Quadra, Quina)", value=False)
         set_sorteio = set(dezenas_extraidas)
         contadores = {5: 0, 4: 0, 3: 0, 2: 0, 1: 0, 0: 0}
-        resultados_processados = []
-
+        resultados = []
         for j in jogos_conferir:
             acertos = sorted(list(set(j) & set_sorteio))
-            qtd = len(acertos)
-            contadores[qtd] += 1
-            resultados_processados.append({"jogo": j, "acertos": acertos, "qtd_acertos": qtd})
-
-        resultados_processados.sort(key=lambda x: x["qtd_acertos"], reverse=True)
-
+            qtd_a = len(acertos)
+            contadores[qtd_a] += 1
+            resultados.append((j, acertos, qtd_a))
+        resultados.sort(key=lambda x: x[2], reverse=True)
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("🏆 QUINA (5)", contadores[5])
         m2.metric("🎯 QUADRA (4)", contadores[4])
         m3.metric("🥉 TERNO (3)", contadores[3])
         m4.metric("🥈 DUQUE (2)", contadores[2])
         m5.metric("❌ SEM PRÊMIO", contadores[0] + contadores[1])
-
-        st.divider()
-        for idx, item in enumerate(resultados_processados):
-            qtd = item["qtd_acertos"]
-            if so_premiados and qtd < 2:
-                continue
-
-            tag = f"{qtd} acertos"
-            if qtd == 5:
-                tag = "🏆 QUINA! PARABÉNS!"
-            elif qtd == 4:
-                tag = "🎯 QUADRA!"
-            elif qtd == 3:
-                tag = "🥉 TERNO!"
-            elif qtd == 2:
-                tag = "🥈 DUQUE!"
-
-            renderizar_card_conferencia_colorido(idx + 1, item["jogo"], item["acertos"], tag, qtd)
+        for idx, (j, acertos, qtd_a) in enumerate(resultados):
+            tag = {5: "🏆 QUINA!", 4: "🎯 QUADRA!", 3: "🥉 TERNO!", 2: "🥈 DUQUE!"}.get(qtd_a, f"{qtd_a} acertos")
+            renderizar_card_conferencia_colorido(idx + 1, j, acertos, tag, qtd_a)
 
 # ==============================================================================
 # ABA: FILTROS & ESTATÍSTICAS
 # ==============================================================================
 with tab_filtros:
     st.subheader(f"Filtros Calibrados nos Últimos {qtd_analise} Concursos (Quina)")
-
     c1, c2 = st.columns(2)
     with c1:
         st.checkbox("Filtrar Soma", key="filtro_soma_ativo")
-        st.caption(f"Min: {stats['min_soma']} | Max: {stats['max_soma']} | Média: {stats['media_soma']:.1f}")
         if st.session_state.filtro_soma_ativo:
             st.slider("Faixa de Soma:", 15, 390, key="faixa_soma")
     with c2:
         st.checkbox("Limitar Consecutivos", key="filtro_consec_ativo")
-        st.caption(f"Maior consecutivo no período: {stats['max_consec']}")
         if st.session_state.filtro_consec_ativo:
             st.slider("Máximo consecutivo:", 1, 5, key="max_consec")
 
-    st.divider()
     ch1, ch2, ch3 = st.columns(3)
     with ch1:
         st.checkbox("Repetição Anterior", key="f_rep_ant_ativo")
@@ -1221,8 +1117,6 @@ with tab_filtros:
             st.slider("Top Quentes:", 0, 5, key="faixa_quentes")
             st.slider("Mais Atrasadas:", 0, 5, key="faixa_frias")
 
-    st.divider()
-    st.markdown("### 📐 Filtro de Quadrantes 4x5 (Quina)")
     cq1, cq2, cq3 = st.columns(3)
     with cq1:
         st.checkbox("Ativar Filtro de Quadrantes", key="filtro_quads_ativo")
@@ -1233,8 +1127,6 @@ with tab_filtros:
         if st.session_state.filtro_quads_ativo:
             st.slider("Mínimo de Quadrantes Presentes:", 1, 4, key="min_quadrantes")
 
-    st.divider()
-    st.write("Padrões da Matriz (Quina):")
     for padrao in ["Moldura", "Centro (Miolo)", "Pares", "Ímpares", "Primos"]:
         s_g = stats["stats_grupos"][padrao]
         chk, sl = st.columns([2, 3])
@@ -1244,211 +1136,36 @@ with tab_filtros:
             if st.session_state.get(f"ativo_{padrao}", False):
                 st.slider(f"Faixa {padrao}", 0, 5, key=f"faixa_{padrao}", label_visibility="collapsed")
 
-    st.divider()
-    st.write("8 Linhas (Matriz 8x10):")
-    cl_btn1, cl_btn2 = st.columns(2)
-    with cl_btn1:
-        if st.button("Ativar 8 Linhas", width="stretch"):
-            for k in linhas_chaves:
-                st.session_state[f"ativo_{k}"] = True
-            st.rerun()
-    with cl_btn2:
-        if st.button("Desativar Todas as Linhas", width="stretch"):
-            for k in linhas_chaves:
-                st.session_state[f"ativo_{k}"] = False
-            st.rerun()
-
-    with st.expander("8 Linhas da Matriz"):
-        for k in linhas_chaves:
-            s_d = stats["stats_grupos"][k]
-            chk, sl = st.columns([2, 3])
-            with chk:
-                st.checkbox(f"{k} (Saídas: {s_d['total_saidas']})", key=f"ativo_{k}")
-            with sl:
-                if st.session_state.get(f"ativo_{k}", False):
-                    st.slider(f"Faixa {k}", 0, 5, key=f"faixa_{k}", label_visibility="collapsed")
-
-    st.divider()
-    st.write("10 Colunas (Matriz 8x10):")
-    cc_btn1, cc_btn2 = st.columns(2)
-    with cc_btn1:
-        if st.button("Ativar 10 Colunas", width="stretch"):
-            for k in colunas_chaves:
-                st.session_state[f"ativo_{k}"] = True
-            st.rerun()
-    with cc_btn2:
-        if st.button("Desativar Todas as Colunas", width="stretch"):
-            for k in colunas_chaves:
-                st.session_state[f"ativo_{k}"] = False
-            st.rerun()
-
-    with st.expander("10 Colunas da Matriz"):
-        for k in colunas_chaves:
-            s_d = stats["stats_grupos"][k]
-            chk, sl = st.columns([2, 3])
-            with chk:
-                st.checkbox(f"{k} (Saídas: {s_d['total_saidas']})", key=f"ativo_{k}")
-            with sl:
-                if st.session_state.get(f"ativo_{k}", False):
-                    st.slider(f"Faixa {k}", 0, 5, key=f"faixa_{k}", label_visibility="collapsed")
-
-    st.divider()
-    st.write("20 Diagonais Cilíndricas (Matriz 8x10):")
-    cd_btn1, cd_btn2 = st.columns(2)
-    with cd_btn1:
-        if st.button("Ativar 20 Diagonais", width="stretch"):
-            for i in range(1, 11):
-                st.session_state[f"ativo_Diag Direita {i:02d}"] = True
-                st.session_state[f"ativo_Diag Esquerda {i:02d}"] = True
-            st.rerun()
-    with cd_btn2:
-        if st.button("Desativar Todas as Diagonais", width="stretch"):
-            for i in range(1, 11):
-                st.session_state[f"ativo_Diag Direita {i:02d}"] = False
-                st.session_state[f"ativo_Diag Esquerda {i:02d}"] = False
-            st.rerun()
-
-    with st.expander("10 Diagonais Direitas"):
-        for k in diag_dir:
-            s_d = stats["stats_grupos"][k]
-            chk, sl = st.columns([2, 3])
-            with chk:
-                st.checkbox(f"{k} (Saídas: {s_d['total_saidas']})", key=f"ativo_{k}")
-            with sl:
-                if st.session_state.get(f"ativo_{k}", False):
-                    st.slider(f"Faixa {k}", 0, 5, key=f"faixa_{k}", label_visibility="collapsed")
-
-    with st.expander("10 Diagonais Esquerdas"):
-        for k in diag_esq:
-            s_d = stats["stats_grupos"][k]
-            chk, sl = st.columns([2, 3])
-            with chk:
-                st.checkbox(f"{k} (Saídas: {s_d['total_saidas']})", key=f"ativo_{k}")
-            with sl:
-                if st.session_state.get(f"ativo_{k}", False):
-                    st.slider(f"Faixa {k}", 0, 5, key=f"faixa_{k}", label_visibility="collapsed")
-
 # ==============================================================================
-# ABA: HISTÓRICO, LINHAS, COLUNAS, MOLDURA/MIOLO & HEATMAP
+# ABA: HISTÓRICO & HEATMAP
 # ==============================================================================
 with tab_hist:
-    st.subheader("🔥 Mapa de Calor Térmico da Quina (Heatmap 8x10)")
-    st.caption(f"Frequência absoluta das 80 dezenas no recorte dos últimos {qtd_analise} sorteios:")
     renderizar_heatmap_8x10_vibrante(stats["cnt_dezenas"], titulo=f"Heatmap das 80 Dezenas — Últimos {qtd_analise} Concursos")
-
-    st.divider()
-    st.subheader(f"Últimos {qtd_analise} Concursos Analisados")
-    c_h1, c_h2 = st.columns([3, 2])
-    with c_h1:
-        dados_tabela = [
-            {
-                "Concurso": f"#{len(historico_ativo)-idx:02d}",
-                "Dezenas": " - ".join([f"{n:02d}" for n in s]),
-                "Soma": sum(s),
-            }
-            for idx, s in enumerate(reversed(historico_ativo))
-        ]
-        st.dataframe(pd.DataFrame(dados_tabela), width="stretch", height=300)
-    with c_h2:
-        top_10 = [(d, stats["cnt_dezenas"][d]) for d in stats["ordenados_freq"][:10]]
-        st.write("**Top 10 Quentes:** " + ", ".join([f"{d:02d} ({qtd}x)" for d, qtd in top_10]))
-        bot_10 = sorted(stats["cnt_dezenas"].items(), key=lambda x: x[1])[:10]
-        st.write("**Top 10 Frias:** " + ", ".join([f"{d:02d} ({qtd}x)" for d, qtd in bot_10]))
-
-    st.divider()
-    st.subheader("🖼️ Desempenho: Moldura (32 dezenas) vs. Miolo (48 dezenas)")
-    col_mold, col_miolo = st.columns(2)
-    s_mold = stats["stats_grupos"]["Moldura"]
-    s_miolo = stats["stats_grupos"]["Centro (Miolo)"]
-    with col_mold:
-        st.metric("Moldura (Perímetro Externo)", f"{s_mold['total_saidas']} saídas", f"Média: {s_mold['media']:.2f}")
-        st.caption(f"Variação: Mínimo {s_mold['min']} | Máximo {s_mold['max']} dezenas.")
-    with col_miolo:
-        st.metric("Miolo (Centro Interno)", f"{s_miolo['total_saidas']} saídas", f"Média: {s_miolo['media']:.2f}")
-        st.caption(f"Variação: Mínimo {s_miolo['min']} | Máximo {s_miolo['max']} dezenas.")
-
-    st.divider()
-    st.subheader("📏 Estatísticas Individuais das 8 Linhas (Quina)")
-    dados_linhas = [
-        {
-            "Linha": k,
-            "Total Saídas": stats["stats_grupos"][k]["total_saidas"],
-            "Média por Jogo": f"{stats['stats_grupos'][k]['media']:.2f}",
-            "Mín": stats["stats_grupos"][k]["min"],
-            "Máx": stats["stats_grupos"][k]["max"],
-            "Dezenas": " ".join([f"{n:02d}" for n in stats["stats_grupos"][k]["dezenas"]]),
-            "Filtro Ativo": "Sim" if st.session_state.get(f"ativo_{k}", False) else "Não",
-        }
-        for k in linhas_chaves
+    dados_tabela = [
+        {"Concurso": f"#{len(historico_ativo)-idx:02d}", "Dezenas": " - ".join([f"{n:02d}" for n in s]), "Soma": sum(s)}
+        for idx, s in enumerate(reversed(historico_ativo))
     ]
-    st.dataframe(pd.DataFrame(dados_linhas).sort_values(by="Total Saídas", ascending=False), width="stretch", height=320)
-
-    st.divider()
-    st.subheader("📐 Estatísticas Individuais das 10 Colunas (Quina)")
-    dados_colunas = [
-        {
-            "Coluna": k,
-            "Total Saídas": stats["stats_grupos"][k]["total_saidas"],
-            "Média por Jogo": f"{stats['stats_grupos'][k]['media']:.2f}",
-            "Mín": stats["stats_grupos"][k]["min"],
-            "Máx": stats["stats_grupos"][k]["max"],
-            "Dezenas": " ".join([f"{n:02d}" for n in stats["stats_grupos"][k]["dezenas"]]),
-            "Filtro Ativo": "Sim" if st.session_state.get(f"ativo_{k}", False) else "Não",
-        }
-        for k in colunas_chaves
-    ]
-    st.dataframe(pd.DataFrame(dados_colunas).sort_values(by="Total Saídas", ascending=False), width="stretch", height=360)
-
-    st.divider()
-    st.subheader("Mapeamento dos 4 Quadrantes (4x5 - 20 Dezenas Cada)")
-    col_q1, col_q2, col_q3, col_q4 = st.columns(4)
-    for idx_q, (nome_q, dezenas_q) in enumerate(mapa_quadrantes.items()):
-        total_saidas_quad = sum(stats["cnt_dezenas"][d] for d in dezenas_q)
-        alvo_col = [col_q1, col_q2, col_q3, col_q4][idx_q]
-        with alvo_col:
-            alvo_col.metric(nome_q, f"{total_saidas_quad} saídas")
-            alvo_col.caption(" ".join([f"{n:02d}" for n in dezenas_q]))
-
-    st.divider()
-    st.subheader("Desempenho das 20 Diagonais (8x10)")
-    dados_diags = [
-        {
-            "Diagonal": k,
-            "Total Saídas": stats["stats_grupos"][k]["total_saidas"],
-            "Média": f"{stats['stats_grupos'][k]['media']:.2f}",
-            "Min": stats["stats_grupos"][k]["min"],
-            "Max": stats["stats_grupos"][k]["max"],
-            "Dezenas": " ".join([f"{n:02d}" for n in stats["stats_grupos"][k]["dezenas"]]),
-            "Ativo": "Sim" if st.session_state.get(f"ativo_{k}", False) else "Não",
-        }
-        for k in (diag_dir + diag_esq)
-    ]
-    st.dataframe(pd.DataFrame(dados_diags).sort_values(by="Total Saídas", ascending=False), width="stretch", height=400)
+    st.dataframe(pd.DataFrame(dados_tabela), width="stretch", height=300)
 
 # ==============================================================================
 # ABA: VOLANTE VISUAL (8x10 EM AZUL QUINA)
 # ==============================================================================
 with tab_volante:
-    st.subheader("Visualizador da Cartela Oficial da Quina (8x10)")
     opcoes_visualizacao = ["Cartela Vazia"]
-
-    lista_fechamento_ativa = (
-        st.session_state.jogos_fechamento_filtrados
-        if st.session_state.jogos_fechamento_filtrados
-        else st.session_state.jogos_fechamento
-    )
-    if lista_fechamento_ativa:
-        opcoes_visualizacao.extend([f"Aposta Depurada - #{i+1:02d}" for i in range(len(lista_fechamento_ativa[:100]))])
+    if st.session_state.jogos_coringa:
+        opcoes_visualizacao.extend([f"Coringa - #{i+1:02d}" for i in range(len(st.session_state.jogos_coringa))])
+    lista_fech = st.session_state.jogos_fechamento_filtrados or st.session_state.jogos_fechamento
+    if lista_fech:
+        opcoes_visualizacao.extend([f"Fechamento - #{i+1:02d}" for i in range(len(lista_fech[:100]))])
     if st.session_state.jogos_aleatorios:
         opcoes_visualizacao.extend([f"Gerador - #{i+1:02d}" for i in range(len(st.session_state.jogos_aleatorios))])
 
     escolha = st.selectbox("Selecione um jogo para ver na cartela:", opcoes_visualizacao)
     jogo_exibir = []
-    if "Aposta Depurada" in escolha:
-        idx = int(escolha.split("#")[1]) - 1
-        jogo_exibir = lista_fechamento_ativa[idx]
+    if "Coringa" in escolha:
+        jogo_exibir = st.session_state.jogos_coringa[int(escolha.split("#")[1]) - 1]
+    elif "Fechamento" in escolha:
+        jogo_exibir = lista_fech[int(escolha.split("#")[1]) - 1]
     elif "Gerador" in escolha:
-        idx = int(escolha.split("#")[1]) - 1
-        jogo_exibir = st.session_state.jogos_aleatorios[idx]
-
+        jogo_exibir = st.session_state.jogos_aleatorios[int(escolha.split("#")[1]) - 1]
     renderizar_volante_8x10(jogo_exibir, titulo=escolha)
